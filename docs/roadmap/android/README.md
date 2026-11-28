@@ -24,6 +24,8 @@ Manifest-backed package discovery and the experimental native socket Binder RPC
 adapter pass focused tests, including remote callbacks/death. Play Store now
 completes initialization and survives a 90-second main-looper observation without
 a native crash, but the freshly captured screen is still blank.
+Manifest-backed service discovery and same-process binding now pass focused
+tests; the observed Play Store/GMS service requests require separate workers.
 Google Play services and native Binder transport remain incomplete. See [the Play Store implementation plan](./play-store.md)
 for verified evidence, dependency order, reproduction commands and acceptance gates.
 Launcher3 and the framework test app remain regression baselines; their success
@@ -83,6 +85,7 @@ does not establish Play Store compatibility.
 ## 4. Supporting Documentation Directory
 
 - [Android Device Window (`device-window.md`)](./device-window.md) — Shell, session controller, and frame presentation.
+- [Service Discovery and Binding (`service-binding.md`)](./service-binding.md) — Manifest resolution, local service lifecycle and process-worker boundary.
 - [Google Play Store (`play-store.md`)](./play-store.md) — Verified blockers, implementation sequence, isolated probes and end-to-end acceptance gates.
 - [Launcher3 Status (`launcher3.md`)](./launcher3.md) — Home launcher compatibility, blockers, and lifecycle.
 - [Framework Services Architecture (`framework-services.md`)](./framework-services.md) — Daemon services, SQLite, Connectivity, and JobScheduler.

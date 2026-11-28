@@ -699,24 +699,17 @@ public final class MuplarContext extends ContextWrapper {
 
     @Override
     public boolean bindService(Intent service, android.content.ServiceConnection conn, int flags) {
-        if (service != null && service.getComponent() != null &&
-            "com.android.quickstep.TouchInteractionService".equals(service.getComponent().getClassName())) {
-            return true;
-        }
-        return false;
+        return MuplarServiceRuntime.bind(this, service, conn, flags, getMainExecutor());
     }
 
     @Override
     public void unbindService(android.content.ServiceConnection conn) {
+        MuplarServiceRuntime.unbind(this, conn);
     }
 
     @Override
     public boolean bindService(Intent service, int flags, Executor executor, android.content.ServiceConnection conn) {
-        if (service != null && service.getComponent() != null &&
-            "com.android.quickstep.TouchInteractionService".equals(service.getComponent().getClassName())) {
-            return true;
-        }
-        return false;
+        return MuplarServiceRuntime.bind(this, service, conn, flags, executor);
     }
 
     @Override

@@ -169,6 +169,14 @@ def main():
             and "main looper exited:" not in text
             and "MUPLAR CRASH HANDLER" not in text),
         "observation_timeout_seconds": args.timeout,
+        "service_binding_rejections": [
+            {"action": None if action == "null" else action,
+             "package": None if package == "null" else package,
+             "component": None if component == "null" else component,
+             "reason": reason}
+            for action, package, component, reason in sorted(set(re.findall(
+                r"\[Muplar/Service\] bind rejected action=(.*?) package=(.*?) component=(.*?) reason=([^\r\n]+)", text)))
+        ],
         "unsupported_system_services": sorted(set(re.findall(
             r"unsupported system service: ([^\r\n]+)", text))),
         "log": str(logpath),

@@ -406,6 +406,26 @@ compatibility. The Binder, two-process RPC, package, manifest, account,
 subscription, notification persistence and Launcher startup/frame regressions
 pass; full formatting and cppcheck checks pass as well.
 
+### Manifest service discovery and local binding — November 28, 2026
+
+Service lookup/resolution now uses actual manifest `ServiceInfo` records and
+compiled intent filters. Same-package, current-process auto-created services run
+real creation, binding, callback, unbinding and destruction paths. Focused
+real-ART tests verify matching, metadata, real Binder results, cancellation and
+callback routing. Other packages, secondary/isolated processes and unsupported
+binding flags are explicitly rejected without false callbacks.
+
+The pinned Play Store fixture now identifies concrete process dependencies:
+`com.google.android.gms/.ads.identifier.service.AdvertisingIdService` for
+`com.google.android.gms.ads.identifier.service.START`, and its own
+`com.google.android.finsky.ipcservers.background.BackgroundGrpcServerAndroidService`
+for `grpc.io.action.BIND`. The probe records these rejected binds in
+`service_binding_rejections`. The UI is still blank, and neither service is
+claimed to run. Implement and test a separate service worker before attempting
+these components; do not load cross-package or `:background` services into the
+calling application process. See [the service-binding milestone](./service-binding.md)
+for exact scope, tests and the next worker acceptance criteria.
+
 ### Static implementation gaps
 
 | Area | Current implementation | Work required |
@@ -413,8 +433,8 @@ pass; full formatting and cppcheck checks pass as well.
 | Account manager | Framework frontend and signed-out query/listener bridge implemented; authentication returns explicit unsupported errors | Authenticator execution, account persistence, identity/permission enforcement and sign-in |
 | Package discovery | Java package/application lookup and enumeration use real APK manifests and requested signer data | Binder-facing consistency, stable identities, visibility policy, splits and update lifecycle |
 | Signature checks | Package-name checks compare real certificate sets; unknown/unverifiable packages and UID checks fail closed | Stable UID mapping, rotation authorization and permission enforcement |
-| Services | General `startService()` returns null; binding mostly special-cases Launcher3 | Instantiate declared services, dispatch lifecycle and bind callbacks, retain connections and handle death |
-| Service/provider resolution | Service queries are empty and provider resolution is incomplete | Manifest-backed service/provider registries and cross-package loading |
+| Services | Real same-package/current-process auto-create binding, callbacks and unbind/destruction; other process targets fail explicitly | Service-worker processes, cross-package identity/permissions, started/foreground lifecycle and restart/death integration |
+| Service/provider resolution | Manifest-backed service component/filter queries implemented; provider resolution incomplete | Separate service execution and real provider discovery/loading |
 | Native Binder/Parcel | Optional native socket RPC adapter passes local ownership and two-process call/callback/death tests; latest Play Store run has no Binder abort | Kernel IPC, credentials/permissions, FD transfer, transparent service mapping and broader native/Java entry points |
 | Network/background work | Connectivity and job APIs include bootstrap stubs | Real behavior for the methods exercised by Play Store and GMS |
 | Notification channels | Persistent package-scoped channel/group metadata and public CRUD/restart tests implemented | Notification delivery, full policy/permissions and framework-format migrations |

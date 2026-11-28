@@ -1,0 +1,37 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.muplar.servicesmoke" android:versionCode="1" android:versionName="1">
+    <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="35" />
+    <application android:label="Service binding smoke"
+        android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        <activity android:name=".MainActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <service android:name=".TargetService" android:exported="true">
+            <meta-data android:name="service.answer" android:value="42" />
+            <intent-filter>
+                <action android:name="com.muplar.servicesmoke.BIND" />
+                <category android:name="com.muplar.servicesmoke.CATEGORY" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="com.muplar.servicesmoke.DATA" />
+                <category android:name="com.muplar.servicesmoke.CATEGORY" />
+                <data android:scheme="muplar" android:host="endpoint"
+                    android:pathPrefix="/bind" android:mimeType="application/x-muplar" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="com.muplar.servicesmoke.RESOURCE" />
+                <category android:name="com.muplar.servicesmoke.RESOURCE_CATEGORY" />
+                <data android:scheme="@string/filter_scheme" android:host="@string/filter_host"
+                    android:pathPrefix="@string/filter_path" android:mimeType="@string/filter_mime" />
+            </intent-filter>
+        </service>
+        <service android:name=".DisabledService" android:enabled="false" android:exported="true">
+            <intent-filter><action android:name="com.muplar.servicesmoke.DISABLED" /></intent-filter>
+        </service>
+        <service android:name=".RemoteProcessService" android:process=":worker" android:exported="true" />
+        <service android:name=".NullBindingService" android:exported="true" />
+    </application>
+</manifest>

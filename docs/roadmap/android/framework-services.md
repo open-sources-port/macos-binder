@@ -126,3 +126,14 @@ provide Android caller-UID permissions, or implement kernel Binder.
 Play Store's latest 90-second probe completes application/activity initialization
 with no native crash or thread-table exhaustion. Fresh frame evidence remains
 uniformly white, so visible UI and sign-in remain unverified.
+
+
+### Manifest-backed service discovery and local lifecycle
+
+[Service binding](./service-binding.md) now resolves manifest components and
+intent filters and runs same-package/current-process auto-create lifecycle with
+real Binders, asynchronous callbacks, cancellation and unbind/destruction.
+Cross-package and declared remote processes require a worker and are rejected
+explicitly. The Play Store probe identifies AdvertisingIdService and its own
+background gRPC service as concrete process dependencies; the screen remains
+blank and GMS execution remains unverified.

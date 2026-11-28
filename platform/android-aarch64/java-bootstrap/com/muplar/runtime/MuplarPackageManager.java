@@ -34,6 +34,7 @@ public final class MuplarPackageManager extends MuplarPackageManagerBridge {
     private final String packageName;
     private final ApplicationInfo applicationInfo;
     private final Resources resources;
+    private final MuplarServiceResolver serviceResolver = new MuplarServiceResolver(this);
 
     public MuplarPackageManager(String packageName,
                                 ApplicationInfo applicationInfo,
@@ -403,7 +404,16 @@ public final class MuplarPackageManager extends MuplarPackageManagerBridge {
         throw new NameNotFoundException(appPackageName);
     }
     @Override public ServiceInfo getServiceInfo(ComponentName component, int flags)
-            throws NameNotFoundException { throw new NameNotFoundException(); }
+            throws NameNotFoundException {
+        if (component == null) throw new NullPointerException("component");
+        List<ResolveInfo> result = queryIntentServices(new Intent().setComponent(component), flags);
+        if (result.isEmpty()) throw new NameNotFoundException(component.flattenToShortString());
+        return result.get(0).serviceInfo;
+    }
+    @Override public ServiceInfo getServiceInfo(ComponentName component, ComponentInfoFlags flags)
+            throws NameNotFoundException {
+        return getServiceInfo(component, (int) flags.getValue());
+    }
     @Override public List<SharedLibraryInfo> getSharedLibraries(int flags) {
         return Collections.emptyList();
     }
@@ -467,10 +477,10 @@ public final class MuplarPackageManager extends MuplarPackageManagerBridge {
         return Collections.emptyList();
     }
     @Override public List<ResolveInfo> queryIntentServices(Intent intent, int flags) {
-        return Collections.emptyList();
+        return serviceResolver.query(intent, flags);
     }
     @Override public List<ResolveInfo> queryIntentServices(Intent intent, ResolveInfoFlags flags) {
-        return Collections.emptyList();
+        return queryIntentServices(intent, flags != null ? (int) flags.getValue() : 0);
     }
     @Override public List<PermissionInfo> queryPermissionsByGroup(String group, int flags) {
         return Collections.emptyList();
@@ -484,10 +494,11 @@ public final class MuplarPackageManager extends MuplarPackageManagerBridge {
         return resolveActivity(intent, flags != null ? (int) flags.getValue() : 0);
     }
     @Override public ResolveInfo resolveService(Intent intent, int flags) {
-        return null;
+        List<ResolveInfo> result = queryIntentServices(intent, flags);
+        return result.isEmpty() ? null : result.get(0);
     }
     @Override public ResolveInfo resolveService(Intent intent, ResolveInfoFlags flags) {
-        return null;
+        return resolveService(intent, flags != null ? (int) flags.getValue() : 0);
     }
     @Override public ProviderInfo resolveContentProvider(String name, int flags) { return null; }
     @Override public Property getProperty(String propertyName,
