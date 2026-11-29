@@ -92,7 +92,7 @@ public final class MuplarContext extends ContextWrapper {
             ? MuplarContext.class.getClassLoader() : classLoader;
         this.applicationInfo = new ApplicationInfo();
         this.applicationInfo.packageName = this.packageName;
-        this.applicationInfo.processName = this.packageName;
+        this.applicationInfo.processName = System.getProperty("muplar.process.name", this.packageName);
         this.applicationInfo.sourceDir = apkPath;
         this.applicationInfo.publicSourceDir = apkPath;
         this.applicationInfo.dataDir = "/data/user/0/" + this.packageName;

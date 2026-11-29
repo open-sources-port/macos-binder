@@ -176,7 +176,7 @@ public final class ArtApkMain {
         }
     }
 
-    private static void loadRuntimeShim() {
+    static void loadRuntimeShim() {
         try {
             System.load("/data/local/tmp/muplar/art/libmuplar_android_art_shim.so");
             System.out.println("[Muplar/ART] runtime shim loaded");
@@ -187,7 +187,7 @@ public final class ArtApkMain {
         }
     }
 
-    private static void loadFrameworkNativeRuntime() {
+    static void loadFrameworkNativeRuntime() {
         try {
             System.load("/system/lib64/libandroid_runtime.so");
             System.out.println("[Muplar/ART] framework native runtime loaded");
@@ -197,7 +197,7 @@ public final class ArtApkMain {
         }
     }
 
-    private static void relaxHiddenApiChecks() {
+    static void relaxHiddenApiChecks() {
         try {
             Class<?> vmRuntime = Class.forName("dalvik.system.VMRuntime");
             java.lang.reflect.Method getRuntime =
@@ -215,7 +215,7 @@ public final class ArtApkMain {
         }
     }
 
-    private static void prepareMainLooper() {
+    static void prepareMainLooper() {
         try {
             Class<?> looperClass = Class.forName("android.os.Looper");
             java.lang.reflect.Method myLooper =
@@ -242,6 +242,10 @@ public final class ArtApkMain {
     }
 
     private static void installActivityThreadForFramework(String packageName) {
+        installActivityThreadForFramework(packageName, packageName);
+    }
+
+    static void installActivityThreadForFramework(String packageName, String processName) {
         try {
             Class<?> activityThreadClass =
                 Class.forName("android.app.ActivityThread");
@@ -256,15 +260,15 @@ public final class ArtApkMain {
             setField(thread, "mCoreSettings",
                 Class.forName("android.os.Bundle").getDeclaredConstructor().newInstance());
             installConfigurationController(thread);
-            String procName = (packageName != null && !packageName.isEmpty())
-                ? packageName : "com.muplar.runtime";
+            String procName = (processName != null && !processName.isEmpty())
+                ? processName : "com.muplar.runtime";
             try {
                 Class<?> bindDataClass = Class.forName("android.app.ActivityThread$AppBindData");
                 Object bindData = allocateWithoutConstructor(bindDataClass);
                 setField(bindData, "processName", procName);
                 Class<?> appInfoClass = Class.forName("android.content.pm.ApplicationInfo");
                 Object appInfo = appInfoClass.getDeclaredConstructor().newInstance();
-                setField(appInfo, "packageName", procName);
+                setField(appInfo, "packageName", packageName);
                 setField(appInfo, "processName", procName);
                 setField(bindData, "appInfo", appInfo);
                 setField(thread, "mBoundApplication", bindData);
@@ -346,7 +350,7 @@ public final class ArtApkMain {
         }
     }
 
-    private static void loadSystemFontMap() {
+    static void loadSystemFontMap() {
         Class<?> typeface = null;
         try {
             typeface = Class.forName("android.graphics.Typeface");
@@ -834,6 +838,16 @@ public final class ArtApkMain {
                                             ClassLoader loader,
                                             String applicationClass)
         throws Exception {
+        return createApplication(packageName, context, loader, applicationClass, false);
+    }
+
+    static Object createWorkerApplication(String packageName, MuplarContext context, ClassLoader loader)
+            throws Exception {
+        return createApplication(packageName, context, loader, "", true);
+    }
+
+    private static Object createApplication(String packageName, Object context, ClassLoader loader,
+                                            String applicationClass, boolean strict) throws Exception {
         Object application;
         String className = applicationClass == null ? "" : applicationClass;
         if (className.isEmpty()) {
@@ -874,6 +888,10 @@ public final class ArtApkMain {
             System.err.println("[Muplar/ART] Application onCreate failed: " + cause);
             if (cause != null) cause.printStackTrace(System.err);
             else t.printStackTrace(System.err);
+            if (strict) {
+                if (cause instanceof Error) throw (Error) cause;
+                throw new IllegalStateException("Worker application initialization failed", cause);
+            }
         }
         return application;
     }
@@ -939,7 +957,7 @@ public final class ArtApkMain {
     }
 
     @SuppressWarnings("unchecked")
-    private static void attachApplicationToActivityThread(Object application) {
+    static void attachApplicationToActivityThread(Object application) {
         try {
             Class<?> activityThreadClass =
                 Class.forName("android.app.ActivityThread");
@@ -975,8 +993,9 @@ public final class ArtApkMain {
                 Object appInfo = null;
                 if (application instanceof android.content.Context) {
                     android.content.Context ctx = (android.content.Context) application;
-                    procName = ctx.getPackageName();
                     appInfo = ctx.getApplicationInfo();
+                    procName = ctx.getApplicationInfo().processName;
+                    if (procName == null || procName.isEmpty()) procName = ctx.getPackageName();
                 }
                 if (procName == null && application != null) {
                     procName = application.getClass().getPackage().getName();
@@ -1216,7 +1235,7 @@ public final class ArtApkMain {
         return allocateInstance.invoke(unsafe, type);
     }
 
-    private static ClassLoader createApkClassLoader(
+    static ClassLoader createApkClassLoader(
         String apkPath,
         String packageName) throws Exception {
         if (apkPath.isEmpty()) {

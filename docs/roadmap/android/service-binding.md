@@ -1,9 +1,10 @@
-# Manifest service discovery and local binding
+# Manifest service discovery and service workers
 
-Milestone, November 28, 2026: service queries now resolve installed manifest
-components, and auto-created services in the calling application's current
-process execute a real lifecycle. This is a limited service runtime; it does not
-start a second application or process.
+The November 28, 2026 milestone added manifest-backed discovery and real
+same-package, current-process service lifecycle. The November 29 milestone adds
+opt-in host-managed worker processes for secondary-process and eligible
+cross-package bindings through native Binder RPC. This remains an experimental
+runtime inside a dedicated test rootfs.
 
 ## Implemented behavior
 
@@ -45,18 +46,55 @@ accepted connection records and propagate instead of inventing a successful
 connection. Queue rejection is explicit; a quitting main looper cannot promise
 successful lifecycle teardown.
 
+## Separate service processes — November 29, 2026
+
+A private `muplard` can enable workers with `--service-worker-sysroot ROOT` and
+`--service-worker-runner PATH`. Without that opt-in, remote-process bindings
+continue to fail explicitly. The manager validates package/process identifiers,
+canonical APK paths within the selected rootfs and the requesting peer. Registered
+package APKs take precedence; an unregistered self-package APK requires a live
+`AppSession` from the same host peer or a known managed worker.
+
+Each binding holds a lease on a persistent daemon connection. Status, acquire
+and release use opcodes 34, 35 and 36; lease ownership belongs to that connection.
+Bindings for the same package, declared process and APK generation share one host
+worker. Disconnect releases its leases. The last release terminates and reaps
+that owned child, with a bounded TERM-to-KILL fallback. A dead generation can
+retain a releasable stale lease while a later acquire starts a fresh generation.
+
+`MuplarServiceWorkerMain` creates the declared application and runs service
+lifecycle on its main looper without creating an Activity or UI `AppSession`.
+Application or main-looper lifecycle failure terminates the worker rather than
+exposing a ready service or waiting on RPC calls that depend on the failed queue.
+The headless worker host preserves the guest exit status with process exit before
+releasing guest mappings; the general guest teardown path can leave secondary
+vCPUs running and remains outside this worker-specific fix.
+The caller connects directly to the worker's native Binder RPC
+endpoint and receives the service's actual Binder, including callbacks into the
+caller. Binder objects are not forwarded through a broker between RPC sessions.
+
+Clients share service instances and intent-filter binding groups. Last-client
+unbind runs `onUnbind` and `onDestroy` before the lease is released. Worker death
+reaches an already connected client through `onServiceDisconnected`; startup
+failure uses `onBindingDied`. Failed connections remain registered until explicit
+unbind, and a subsequent bind can create a new worker. Automatic reconnection is
+not implemented.
+
 ## Boundaries
 
-- Cross-package services and manifest-declared secondary/isolated processes are
-  rejected before instantiation. They require a separate service-worker runtime.
+- Cross-package execution is limited to exported services without a declared
+  permission. Secondary processes in the caller's own package are supported.
+  `FLAG_ISOLATED_PROCESS` targets remain rejected because isolated Android UID
+  identity is unavailable. A separate host process does not provide Android's
+  caller-UID or permission model.
 - Only the existing integer-flag `bindService` frontend overloads with
   `BIND_AUTO_CREATE` are implemented here. Additional binding modes, started or
-  foreground service lifecycle, process restart/reconnection and full Context
+  foreground service lifecycle, automatic restart/reconnection and full Context
   overload coverage remain open.
 - Package visibility, dynamic enabled-state policy, Android caller-UID and
-  permission enforcement remain broader runtime gaps. Local service execution is
-  limited to the caller's own package; it is not an authorization model for
-  executing another package inside the caller.
+  permission enforcement remain broader runtime gaps. Worker endpoints are for
+  private test instances. File-descriptor transfer and cross-session Binder
+  forwarding remain outside the native adapter's scope.
 - The former Launcher3 Quickstep special case no longer returns a successful bind
   without a callback or service. An unsupported target now fails explicitly.
 
@@ -67,20 +105,41 @@ as described in [the transport decision](./binder-rpc.md). Build and stage the
 bootstrap jar using `--no-sync`; do not update running user prefixes.
 
 ```sh
+cmake --build build --target mup muplard
 sh tools/build-art-bootstrap-jar.sh --no-sync
 bash tests/assets/android-services/build-apk.sh
+bash tests/assets/android-service-workers/build-apk.sh
+python3 tests/android/worker_host.py
 python3 tests/android/service_binding.py --sysroot build/opengapps/probe-rootfs
+python3 tests/android/service_workers.py --sysroot build/opengapps/probe-rootfs
 python3 platform/android-aarch64/compat/opengapps/probe-launch.py \
-  --sysroot build/opengapps/probe-rootfs --timeout 90 --fresh-data
+  --sysroot build/opengapps/probe-rootfs --timeout 90 --fresh-data --service-workers
 ```
 
-The real-ART fixture covers compiled manifest metadata; action/category,
+The local real-ART fixture covers compiled manifest metadata; action/category,
 resource-backed MIME/URI filters and negative matches; explicit/disabled queries;
 unknown/disabled/remote-process rejection; implicit-bind validation; real Binder
 transactions; shared/duplicate bindings; cancellation before creation; rapid
 rebinding; retained-service onRebind and cached-Binder behavior; main/executor
 callbacks; null binding; unbind and destruction.
 Results and phase markers are saved under `build/android-service-test/`.
+
+The separate worker fixture verifies independent application/static state and
+manifest process identity, shared main/executor bindings, real Binder results and
+callbacks, last-release lifecycle and host reaping, controlled worker death and
+failed transactions, explicit fresh rebinding, remote null binding, and deliberate
+application/`Service.onCreate` failures. Both startup-failure cases must deliver
+`onBindingDied`, allow explicit unbind, exit nonzero and be reaped without
+a native crash. The full fixture uses six worker generations. The runner
+selects the crash-test host PID from its private daemon's generation records and
+checks its parent before killing it; it never uses a guest-reported PID.
+Results are saved under `build/android-service-worker-test/`.
+
+The host-only `worker_host.py` regression uses a fake runner without ART. It
+covers lease sharing and ownership, disconnect cleanup, stale dead generations,
+registry preference, self-package authorization, path/symlink rejection and
+TERM-to-KILL shutdown/reaping. Its logs/results use a private `build/wh-*/`
+directory. Only build artifacts and the dedicated rootfs are staged.
 
 ## Play Store evidence and next dependency
 
@@ -93,19 +152,36 @@ bind them:
 - `com.android.vending/com.google.android.finsky.ipcservers.background.BackgroundGrpcServerAndroidService`,
   requested by `grpc.io.action.BIND`, needs its declared secondary process.
 
-The probe records distinct rejected bindings in `service_binding_rejections`.
-Resolution does not imply that either service is running. The current store
-screen remains blank; sign-in, catalog and install support remain unverified.
+The probe retains `service_binding_rejections` and now records worker
+acquisitions, startup failures, readiness and service creation. The latest
+worker-enabled probe (`--timeout 90`) creates Play Store's real
+`BackgroundGrpcServerAndroidService` in `com.android.vending:background`; its log
+shows `getDownloads()` calls. GMS application initialization fails with
+`Must call PhenotypeFlag.init() first` before its advertising service is ready.
+The GMS worker exits normally with status 1 and is reaped; the caller receives
+an explicit `Worker exited before ready` failure.
 
-Next, implement an isolated service-worker entry point and host-managed process
-startup, beginning with the small `:worker` test service. Connect it through the
-existing native Binder RPC transport and verify callback, unbind, worker death
-and process identity before attempting the real Play Store/GMS components.
-Running these components inside the caller would conceal the process dependency.
+The final probe ran for 90.08 seconds: the parent application/activity
+complete creation, the main looper remains running, and no native crash or
+pre-stop process exit is observed. The fresh 1080×1920 frame remains uniform
+white. The guest reaches elfuse's 64-thread table limit, so the probe still fails
+its acceptance check with `guest_thread_exhaustion=true`. All three worker
+processes are reaped, and `service_worker_cleanup_timed_out=false`.
 
-The latest 90-second Play Store observation completes application/activity
-creation and retains a running main looper without a native crash or thread-table
-exhaustion. Its fresh 1080×1920 frame remains uniform white. Existing package and
-Binder regressions and an isolated Launcher startup/frame check pass. Java
-bootstrap compilation, full CI formatting/cppcheck, fixture shell syntax and
-`git diff --check` pass. Only build artifacts and the dedicated rootfs were staged.
+Earlier repeated worker-enabled observations also exposed an intermittent native
+RPC connection thread-creation abort in `RpcSession::setupUnixDomainClient`,
+followed by a signal-11 host exit during general guest teardown. Bounded daemon
+cleanup also reached its deadline in an earlier aborted run. The final run does
+not establish that those resource/teardown failures are fixed. The probe records elapsed observation
+time and the cleanup flag alongside worker-log paths in
+`build/opengapps/probe-result.json`.
+
+The six-generation worker fixture, local service, Binder/Parcel, two-process RPC
+and package regressions pass. Java/C++ builds and full CI formatting/cppcheck
+checks pass. Sign-in, catalog and installation remain unverified, and
+`play_store_support_verified` remains false.
+
+The next dependencies are the actual GMS initialization/provider/module context
+and handling the thread and resource failures exposed by real background work. A running
+worker and successful service transactions do not establish visible Play Store
+support.

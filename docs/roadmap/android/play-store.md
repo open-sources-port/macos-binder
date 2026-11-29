@@ -420,11 +420,62 @@ The pinned Play Store fixture now identifies concrete process dependencies:
 `com.google.android.gms.ads.identifier.service.START`, and its own
 `com.google.android.finsky.ipcservers.background.BackgroundGrpcServerAndroidService`
 for `grpc.io.action.BIND`. The probe records these rejected binds in
-`service_binding_rejections`. The UI is still blank, and neither service is
-claimed to run. Implement and test a separate service worker before attempting
-these components; do not load cross-package or `:background` services into the
-calling application process. See [the service-binding milestone](./service-binding.md)
-for exact scope, tests and the next worker acceptance criteria.
+`service_binding_rejections`. At this milestone, the UI was still blank and
+neither service was running. The next dependency was a separate service worker,
+implemented in the following milestone. See [service binding](./service-binding.md)
+for exact scope and reproduction.
+
+### Host-managed service workers — November 29, 2026
+
+Private test daemons can now start separate ART service processes through native
+Binder RPC. Each worker initializes its own application and declared process,
+runs real service lifecycle and returns the service's actual Binder. Per-client
+leases share a worker and release it after the last unbind or client disconnect;
+the host terminates and reaps owned children. Worker death reaches the client,
+and an explicit fresh bind can start a replacement. Application startup failure
+terminates the worker instead of reporting readiness. Worker process exit
+preserves the guest status without entering the unsafe general guest teardown
+path while secondary vCPUs are still running; general teardown remains open.
+
+The real-ART regression verifies application/static-state separation, process
+identity, shared main/executor bindings, Binder results and callbacks, last-client
+unbind/destruction and host cleanup, controlled death/dead transactions, fresh
+rebinding and remote null binding. Deliberate application and `Service.onCreate`
+failures deliver `onBindingDied`, exit nonzero and are reaped without a native
+crash; the complete fixture uses six worker generations. A host-only fake-runner
+regression verifies lease ownership, APK selection/authorization, path confinement
+and shutdown escalation. Enable this experimental path only in a dedicated rootfs
+through `--service-worker-sysroot`/`--service-worker-runner`; the Play Store probe exposes
+`--service-workers`.
+
+The latest worker-enabled Play Store probe (`--timeout 90`) creates the actual
+background gRPC service in `com.android.vending:background` and logs
+`getDownloads()` calls. The GMS advertising-service worker instead fails during
+application initialization with `Must call PhenotypeFlag.init() first`, exits
+normally with status 1 and is reaped. The caller receives
+`Worker exited before ready`.
+
+The final probe ran for 90.08 seconds. Parent application and
+activity creation complete, the main looper remains running, and no native crash
+or pre-stop process exit is observed. The fresh 1080×1920 frame remains uniform
+white. The guest reaches elfuse's 64-thread limit, so the probe still fails with
+`guest_thread_exhaustion=true`. All three workers are reaped and
+`service_worker_cleanup_timed_out=false`.
+
+Earlier repeated runs exposed intermittent RPC connection thread-creation aborts
+in `RpcSession::setupUnixDomainClient`, signal-11 host exit during general guest
+teardown and incomplete bounded daemon cleanup. The final run does not establish
+that those failures are fixed. Elapsed observation time, cleanup status, worker
+evidence and log paths are recorded in `build/opengapps/probe-result.json`.
+The six-generation worker, local service, Binder/Parcel, two-process RPC and
+package regressions pass, as do Java/C++ builds and full formatting/cppcheck.
+
+Visible store UI, sign-in, catalog and installation remain unverified.
+`play_store_support_verified` remains false. Next, investigate GMS's actual
+initialization/provider/module context and handling thread and resource failures.
+Cross-package workers currently accept only exported, unprotected services;
+Android UID and permission enforcement, isolated-UID services, started/foreground lifecycle,
+automatic restart/reconnection and native FD transfer remain open.
 
 ### Static implementation gaps
 
@@ -433,9 +484,9 @@ for exact scope, tests and the next worker acceptance criteria.
 | Account manager | Framework frontend and signed-out query/listener bridge implemented; authentication returns explicit unsupported errors | Authenticator execution, account persistence, identity/permission enforcement and sign-in |
 | Package discovery | Java package/application lookup and enumeration use real APK manifests and requested signer data | Binder-facing consistency, stable identities, visibility policy, splits and update lifecycle |
 | Signature checks | Package-name checks compare real certificate sets; unknown/unverifiable packages and UID checks fail closed | Stable UID mapping, rotation authorization and permission enforcement |
-| Services | Real same-package/current-process auto-create binding, callbacks and unbind/destruction; other process targets fail explicitly | Service-worker processes, cross-package identity/permissions, started/foreground lifecycle and restart/death integration |
-| Service/provider resolution | Manifest-backed service component/filter queries implemented; provider resolution incomplete | Separate service execution and real provider discovery/loading |
-| Native Binder/Parcel | Optional native socket RPC adapter passes local ownership and two-process call/callback/death tests; latest Play Store run has no Binder abort | Kernel IPC, credentials/permissions, FD transfer, transparent service mapping and broader native/Java entry points |
+| Services | Real local auto-create lifecycle and opt-in separate worker processes with Binder callbacks, death, explicit rebind and cleanup | Android UID/permissions, isolated-UID services, started/foreground lifecycle, automatic reconnection and thread budget |
+| Service/provider resolution | Manifest-backed service queries and eligible worker execution implemented; provider resolution incomplete | Real provider discovery/loading and GMS initialization context |
+| Native Binder/Parcel | Optional native socket RPC adapter passes ownership and two-process call/callback/death tests; repeated Play Store probes exposed RPC setup aborts under resource exhaustion | Thread/resource-failure handling, kernel IPC, credentials/permissions, FD transfer, transparent service mapping and broader native/Java entry points |
 | Network/background work | Connectivity and job APIs include bootstrap stubs | Real behavior for the methods exercised by Play Store and GMS |
 | Notification channels | Persistent package-scoped channel/group metadata and public CRUD/restart tests implemented | Notification delivery, full policy/permissions and framework-format migrations |
 | Downloads and installation | Full Play Store download-to-install flow is unverified | Persistent downloads, installer sessions, split APKs, update/rollback behavior and truthful status callbacks |

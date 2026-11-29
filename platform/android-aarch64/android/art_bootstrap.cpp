@@ -634,15 +634,31 @@ ArtBootstrapPlan build_art_bootstrap_plan(const ArtBootstrapConfig &config)
         plan.argv.push_back("--application");
         plan.argv.push_back("--nice-name=muplar-art");
     }
-    plan.argv.push_back("com.muplar.runtime.ArtApkMain");
-    plan.argv.push_back(plan.guest_apk_path.empty() ? plan.apk_path.string()
-                                                    : plan.guest_apk_path);
-    if (plan.package_name)
-        plan.argv.push_back(*plan.package_name);
-    if (plan.launch_activity)
-        plan.argv.push_back(*plan.launch_activity);
-    if (plan.application_class)
-        plan.argv.push_back(*plan.application_class);
+    const char *worker_package = std::getenv("MUPLAR_SERVICE_WORKER_PACKAGE");
+    if (worker_package && *worker_package) {
+        const char *process = std::getenv("MUPLAR_SERVICE_WORKER_PROCESS");
+        const char *socket = std::getenv("MUPLAR_SERVICE_WORKER_SOCKET");
+        if (!plan.package_name || *plan.package_name != worker_package ||
+            !process || !*process || !socket || *socket != '/') {
+            plan.missing_required_inputs.push_back(
+                "valid service-worker identity/socket");
+        }
+        plan.argv.push_back("com.muplar.runtime.MuplarServiceWorkerMain");
+        plan.argv.push_back(plan.guest_apk_path);
+        plan.argv.push_back(worker_package);
+        plan.argv.push_back(process ? process : "");
+        plan.argv.push_back(socket ? socket : "");
+    } else {
+        plan.argv.push_back("com.muplar.runtime.ArtApkMain");
+        plan.argv.push_back(plan.guest_apk_path.empty() ? plan.apk_path.string()
+                                                        : plan.guest_apk_path);
+        if (plan.package_name)
+            plan.argv.push_back(*plan.package_name);
+        if (plan.launch_activity)
+            plan.argv.push_back(*plan.launch_activity);
+        if (plan.application_class)
+            plan.argv.push_back(*plan.application_class);
+    }
 
     return plan;
 }

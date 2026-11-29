@@ -69,12 +69,20 @@ final class MuplarServiceRuntime {
         if (resolved == null) return rejected(request, null, "not-found");
         ServiceInfo info = resolved.serviceInfo;
         ComponentName name = new ComponentName(info.packageName, info.name);
-        if (!context.getPackageName().equals(info.packageName)) {
-            return rejected(request, name, "cross-package-worker-unavailable");
+        boolean foreign = !context.getPackageName().equals(info.packageName);
+        boolean otherProcess = info.processName != null &&
+            !info.processName.equals(context.getApplicationInfo().processName);
+        if ((info.flags & ServiceInfo.FLAG_ISOLATED_PROCESS) != 0) {
+            return rejected(request, name, "isolated-process-identity-unavailable");
         }
-        if ((info.flags & ServiceInfo.FLAG_ISOLATED_PROCESS) != 0 ||
-                (info.processName != null && !info.processName.equals(context.getApplicationInfo().processName))) {
-            return rejected(request, name, "remote-process-worker-unavailable");
+        if (foreign && (!info.exported || (info.permission != null && !info.permission.isEmpty()))) {
+            return rejected(request, name, "cross-package-permission-unsupported");
+        }
+        if (foreign || otherProcess) {
+            if (!MuplarRemoteServices.available()) return rejected(request, name,
+                foreign ? "cross-package-worker-unavailable" : "remote-process-worker-unavailable");
+            if (flags != Context.BIND_AUTO_CREATE) return rejected(request, name, "unsupported-bind-flags-" + flags);
+            return MuplarRemoteServices.bind(context, request, info, callback, executor);
         }
         if (flags != Context.BIND_AUTO_CREATE) return rejected(request, name, "unsupported-bind-flags-" + flags);
         if (!(context.getApplicationContext() instanceof Application)) {
@@ -123,7 +131,11 @@ final class MuplarServiceRuntime {
                 }
             }
         }
-        if (changed.isEmpty()) throw new IllegalArgumentException("Service connection is not registered");
+        boolean remote = MuplarRemoteServices.unbind(context, callback);
+        if (changed.isEmpty()) {
+            if (remote) return;
+            throw new IllegalArgumentException("Service connection is not registered");
+        }
         if (!mainHandler().post(new Runnable() {
             @Override public void run() { for (Record record : changed) release(record); }
         })) {

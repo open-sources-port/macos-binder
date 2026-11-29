@@ -44,6 +44,9 @@ enum class Opcode : uint16_t {
     QueryTabFinished = 31,
     GetClipboard = 32,
     SetClipboard = 33,
+    ServiceWorkerStatus = 34,
+    ServiceWorkerAcquire = 35,
+    ServiceWorkerRelease = 36,
 };
 
 struct MessageHeader {

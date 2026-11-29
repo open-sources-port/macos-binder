@@ -12,6 +12,9 @@
 #include <iomanip>
 #include <poll.h>
 #include <string>
+#include <spawn.h>
+#include <thread>
+#include <sys/wait.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -25,7 +28,10 @@
 
 #ifdef __APPLE__
 #include <sys/ucred.h>
+#include <mach-o/dyld.h>
 #endif
+
+extern char **environ;
 
 namespace fs = std::filesystem;
 using muplar::services::MessageHeader;
@@ -52,6 +58,594 @@ struct Client {
     std::string app_package;
     std::string app_activity;
 };
+
+// A worker is owned by this daemon until waitpid reaps it. Leases belong to a
+// particular live client fd and remain valid (but dead) across worker failure.
+class ServiceWorkers
+{
+    struct Worker {
+        uint64_t generation = 0;
+        std::string key;
+        std::string package;
+        std::string process;
+        fs::path apk;
+        fs::path log;
+        fs::path socket;
+        std::string guest_socket;
+        pid_t pid = 0;
+        bool stopping = false;
+        bool killed = false;
+        std::chrono::steady_clock::time_point deadline;
+        std::unordered_set<uint64_t> leases;
+    };
+    struct Lease {
+        int owner_fd = -1;
+        uint64_t worker = 0;
+    };
+    fs::path root_;
+    fs::path runner_;
+    fs::path logs_;
+    fs::path sockets_;
+    std::string daemon_guest_socket_;
+    bool enabled_ = false;
+    uint64_t next_generation_ = 1;
+    uint64_t next_lease_ = 1;
+    std::unordered_map<uint64_t, Worker> workers_;
+    std::unordered_map<std::string, uint64_t> active_;
+    std::unordered_map<uint64_t, Lease> leases_;
+
+    static bool within(const fs::path &path, const fs::path &root)
+    {
+        auto relative = path.lexically_relative(root);
+        if (relative.empty() || relative.is_absolute())
+            return false;
+        for (const auto &part : relative) {
+            if (part == "..")
+                return false;
+        }
+        return true;
+    }
+
+    static bool identifier(const std::string &value, bool process)
+    {
+        if (value.empty() || value.size() > 255)
+            return false;
+        bool segment_start = true;
+        bool colon = false;
+        for (unsigned char character : value) {
+            if (character == '.' || (process && character == ':' && !colon)) {
+                if (segment_start)
+                    return false;
+                if (character == ':')
+                    colon = true;
+                segment_start = true;
+            } else if ((character >= 'a' && character <= 'z') ||
+                       (character >= 'A' && character <= 'Z') ||
+                       character == '_' ||
+                       (!segment_start && character >= '0' &&
+                        character <= '9')) {
+                segment_start = false;
+            } else {
+                return false;
+            }
+        }
+        return !segment_start;
+    }
+
+    static bool safe_path(const std::string &value)
+    {
+        if (value.empty() || value.size() > 4096 || value.front() != '/' ||
+            value.find_first_of("\r\n") != std::string::npos ||
+            value.find('\0') != std::string::npos)
+            return false;
+        for (const auto &part : fs::path(value)) {
+            if (part == "..")
+                return false;
+        }
+        return true;
+    }
+
+    bool resolve_apk(const std::string &value, bool registered, fs::path &apk)
+    {
+        if (!safe_path(value))
+            return false;
+        fs::path candidate = root_ / fs::path(value).relative_path();
+        // Older host registries may already contain a host path inside rootfs.
+        if (registered && within(fs::path(value).lexically_normal(), root_))
+            candidate = value;
+        std::error_code error;
+        apk = fs::canonical(candidate, error);
+        return !error && within(apk, root_) && apk.extension() == ".apk" &&
+               fs::is_regular_file(apk, error) && !error;
+    }
+
+    static bool registry_apk(const fs::path &registry,
+                             const std::string &package,
+                             std::string &apk)
+    {
+        std::ifstream input(registry);
+        std::string line, current_package, current_apk;
+        while (std::getline(input, line)) {
+            if (!line.empty() && line.back() == '\r')
+                line.pop_back();
+            if (line == "---") {
+                if (current_package == package) {
+                    apk = current_apk;
+                    return true;
+                }
+                current_package.clear();
+                current_apk.clear();
+            } else if (line.compare(0, 8, "package=") == 0) {
+                current_package = line.substr(8);
+            } else if (line.compare(0, 4, "apk=") == 0) {
+                current_apk = line.substr(4);
+            }
+        }
+        if (current_package == package) {
+            apk = current_apk;
+            return true;
+        }
+        return false;
+    }
+
+    bool self_package(const Client &client,
+                      const std::vector<Client> &clients,
+                      const std::string &package) const
+    {
+        if (client.pid <= 0)
+            return false;
+        for (const auto &session : clients) {
+            if (session.pid == client.pid && session.uid == client.uid &&
+                session.app_package == package)
+                return true;
+        }
+        for (const auto &entry : workers_) {
+            const Worker &worker = entry.second;
+            if (worker.pid == client.pid && !worker.stopping &&
+                worker.package == package)
+                return true;
+        }
+        return false;
+    }
+
+    void unindex(const Worker &worker)
+    {
+        auto active = active_.find(worker.key);
+        if (active != active_.end() && active->second == worker.generation)
+            active_.erase(active);
+    }
+
+    void terminate(Worker &worker, const char *reason)
+    {
+        unindex(worker);
+        if (worker.pid <= 0 || worker.stopping)
+            return;
+        worker.stopping = true;
+        worker.deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+        // Only an unreaped child PID owned by this daemon is signalled.
+        kill(worker.pid, SIGTERM);
+        std::cerr << "[muplard/ServiceWorker] stopping pid=" << worker.pid
+                  << " generation=" << worker.generation << " reason=" << reason
+                  << std::endl;
+    }
+
+    bool spawn(Worker &worker,
+               int server_fd,
+               const std::vector<Client> &clients,
+               std::string &error)
+    {
+        int log_fd =
+            open(worker.log.c_str(),
+                 O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (log_fd < 0) {
+            error = "worker-log-open-failed";
+            return false;
+        }
+        if (log_fd <= STDERR_FILENO) {
+            int duplicate = fcntl(log_fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+            close(log_fd);
+            log_fd = duplicate;
+            if (log_fd < 0) {
+                error = "worker-log-duplicate-failed";
+                return false;
+            }
+        }
+        posix_spawn_file_actions_t actions;
+        if (posix_spawn_file_actions_init(&actions) != 0) {
+            close(log_fd);
+            error = "spawn-actions-failed";
+            return false;
+        }
+        int result = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO,
+                                                      "/dev/null", O_RDONLY, 0);
+        if (result == 0)
+            result = posix_spawn_file_actions_adddup2(&actions, log_fd,
+                                                      STDOUT_FILENO);
+        if (result == 0)
+            result = posix_spawn_file_actions_adddup2(&actions, log_fd,
+                                                      STDERR_FILENO);
+        if (result == 0 && log_fd > STDERR_FILENO)
+            result = posix_spawn_file_actions_addclose(&actions, log_fd);
+        if (result == 0 && server_fd > STDERR_FILENO)
+            result = posix_spawn_file_actions_addclose(&actions, server_fd);
+        for (const auto &client : clients) {
+            if (result == 0 && client.fd > STDERR_FILENO)
+                result = posix_spawn_file_actions_addclose(&actions, client.fd);
+        }
+        std::vector<std::string> arguments = {runner_.string(), "--sysroot",
+                                              root_.string(), "--apk",
+                                              worker.apk.string()};
+        std::vector<char *> argv;
+        for (auto &argument : arguments)
+            argv.push_back(argument.data());
+        argv.push_back(nullptr);
+        static const std::vector<std::string> replaced = {
+            "MUPLAR_SERVICE_WORKER_PACKAGE=", "MUPLAR_SERVICE_WORKER_PROCESS=",
+            "MUPLAR_SERVICE_WORKER_SOCKET=", "MUPLAR_SERVICE_SOCKET="};
+        std::vector<std::string> environment;
+        for (char **entry = environ; entry && *entry; ++entry) {
+            bool replace = false;
+            for (const auto &prefix : replaced) {
+                if (std::strncmp(*entry, prefix.c_str(), prefix.size()) == 0)
+                    replace = true;
+            }
+            if (!replace)
+                environment.emplace_back(*entry);
+        }
+        environment.push_back(replaced[0] + worker.package);
+        environment.push_back(replaced[1] + worker.process);
+        environment.push_back(replaced[2] + worker.guest_socket);
+        environment.push_back(replaced[3] + daemon_guest_socket_);
+        std::vector<char *> envp;
+        for (auto &entry : environment)
+            envp.push_back(entry.data());
+        envp.push_back(nullptr);
+        posix_spawnattr_t attributes;
+        bool attributes_ready = false;
+        if (result == 0) {
+            result = posix_spawnattr_init(&attributes);
+            attributes_ready = result == 0;
+        }
+#ifdef POSIX_SPAWN_CLOEXEC_DEFAULT
+        if (result == 0)
+            result = posix_spawnattr_setflags(&attributes,
+                                              POSIX_SPAWN_CLOEXEC_DEFAULT);
+#endif
+        if (result == 0)
+            result = posix_spawn(&worker.pid, runner_.c_str(), &actions,
+                                 &attributes, argv.data(), envp.data());
+        if (attributes_ready)
+            posix_spawnattr_destroy(&attributes);
+        posix_spawn_file_actions_destroy(&actions);
+        close(log_fd);
+        if (result != 0) {
+            worker.pid = 0;
+            error = "worker-spawn-failed-" + std::to_string(result);
+            return false;
+        }
+        std::cerr << "[muplard/ServiceWorker] started package="
+                  << worker.package << " process=" << worker.process
+                  << " pid=" << worker.pid << " socket=" << worker.guest_socket
+                  << " log=" << worker.log.string()
+                  << " generation=" << worker.generation << std::endl;
+        return true;
+    }
+
+public:
+    bool configure(const fs::path &root,
+                   const fs::path &runner,
+                   const fs::path &daemon_socket,
+                   std::string &error)
+    {
+        if (root.empty()) {
+            if (!runner.empty()) {
+                error =
+                    "--service-worker-runner requires --service-worker-sysroot";
+                return false;
+            }
+            return true;
+        }
+        std::error_code ec;
+        root_ = fs::canonical(root, ec);
+        if (ec || !fs::is_directory(root_) || !safe_path(root_.string())) {
+            error = "invalid service worker sysroot";
+            return false;
+        }
+        runner_ = fs::canonical(runner, ec);
+        if (ec || !fs::is_regular_file(runner_) ||
+            access(runner_.c_str(), X_OK) != 0) {
+            error = "invalid service worker runner";
+            return false;
+        }
+        fs::path socket = fs::canonical(daemon_socket, ec);
+        if (ec || !within(socket, root_)) {
+            error = "service worker daemon socket must be inside sysroot";
+            return false;
+        }
+        daemon_guest_socket_ =
+            "/" + socket.lexically_relative(root_).generic_string();
+        fs::path temporary = fs::weakly_canonical(root_ / "tmp", ec);
+        if (ec || !within(temporary, root_)) {
+            error = "service worker temporary directory escapes sysroot";
+            return false;
+        }
+        fs::create_directories(temporary, ec);
+        temporary = fs::canonical(temporary, ec);
+        if (ec || !within(temporary, root_)) {
+            error = "service worker temporary directory escapes sysroot";
+            return false;
+        }
+        logs_ = fs::weakly_canonical(
+            root_ / "data/local/tmp/muplar/service-workers", ec);
+        if (ec || !within(logs_, root_)) {
+            error = "service worker log directory escapes sysroot";
+            return false;
+        }
+        fs::create_directories(logs_, ec);
+        logs_ = fs::canonical(logs_, ec);
+        if (ec || !within(logs_, root_)) {
+            error = "service worker log directory escapes sysroot";
+            return false;
+        }
+        std::string pattern = (temporary / "wrXXXXXX").string();
+        std::vector<char> writable(pattern.begin(), pattern.end());
+        writable.push_back('\0');
+        char *created = mkdtemp(writable.data());
+        if (!created) {
+            error = "could not create service worker socket directory";
+            return false;
+        }
+        sockets_ = created;
+        if ((sockets_ / "g18446744073709551615.sock").string().size() >=
+                sizeof(static_cast<sockaddr_un *>(nullptr)->sun_path) ||
+            (root_ / "tmp" / sockets_.filename() / "g18446744073709551615.sock")
+                    .string()
+                    .size() >=
+                sizeof(static_cast<sockaddr_un *>(nullptr)->sun_path)) {
+            fs::remove(sockets_, ec);
+            sockets_.clear();
+            error = "service worker socket path is too long";
+            return false;
+        }
+        enabled_ = true;
+        return true;
+    }
+
+    bool enabled() const { return enabled_; }
+
+    std::string status(int fd, const std::string &lease)
+    {
+        tick();
+        if (lease.empty())
+            return enabled_ ? "enabled" : "disabled";
+        uint64_t id;
+        if (!parse_lease(lease, id))
+            return "error\ninvalid-lease";
+        auto found = leases_.find(id);
+        if (found == leases_.end() || found->second.owner_fd != fd)
+            return "error\nlease-not-owned";
+        auto worker = workers_.find(found->second.worker);
+        return worker != workers_.end() && worker->second.pid > 0 &&
+                       !worker->second.stopping
+                   ? "alive"
+                   : "dead";
+    }
+
+    std::string acquire(const Client &client,
+                        const std::vector<Client> &clients,
+                        int server_fd,
+                        const fs::path &registry,
+                        const std::string &payload)
+    {
+        tick();
+        if (!enabled_)
+            return "error\nservice-workers-disabled";
+        size_t first = payload.find('\n');
+        size_t second =
+            first == std::string::npos ? first : payload.find('\n', first + 1);
+        if (first == std::string::npos || second == std::string::npos ||
+            payload.find('\n', second + 1) != std::string::npos)
+            return "error\ninvalid-worker-request";
+        std::string package = payload.substr(0, first);
+        std::string process = payload.substr(first + 1, second - first - 1);
+        std::string requested_apk = payload.substr(second + 1);
+        if (!identifier(package, false) || !identifier(process, true) ||
+            !safe_path(requested_apk))
+            return "error\ninvalid-worker-request";
+        std::string selected_apk;
+        bool registered = registry_apk(registry, package, selected_apk);
+        if (!registered) {
+            if (!self_package(client, clients, package))
+                return "error\npackage-not-registered-or-owned";
+            selected_apk = requested_apk;
+        }
+        fs::path apk;
+        if (!resolve_apk(selected_apk, registered, apk))
+            return "error\ninvalid-worker-apk";
+        struct stat info{};
+        if (stat(apk.c_str(), &info) != 0)
+            return "error\nworker-apk-stat-failed";
+        std::error_code ec;
+        auto modified = fs::last_write_time(apk, ec).time_since_epoch().count();
+        if (ec)
+            return "error\nworker-apk-stat-failed";
+        std::string key = package + "\n" + process + "\n" + apk.string() +
+                          "\n" + std::to_string(info.st_dev) + ":" +
+                          std::to_string(info.st_ino) + ":" +
+                          std::to_string(info.st_size) + ":" +
+                          std::to_string(static_cast<int64_t>(modified));
+        auto active = active_.find(key);
+        uint64_t generation;
+        if (active == active_.end()) {
+            Worker worker;
+            worker.generation = next_generation_++;
+            worker.key = key;
+            worker.package = package;
+            worker.process = process;
+            worker.apk = apk;
+            std::string basename =
+                "g" + std::to_string(worker.generation) + ".sock";
+            worker.socket = sockets_ / basename;
+            worker.guest_socket =
+                "/tmp/" + sockets_.filename().string() + "/" + basename;
+            worker.log = logs_ / (sockets_.filename().string() + "-" +
+                                  std::to_string(worker.generation) + ".log");
+            std::string error;
+            if (!spawn(worker, server_fd, clients, error))
+                return "error\n" + error;
+            generation = worker.generation;
+            workers_.emplace(generation, std::move(worker));
+            active_.emplace(key, generation);
+        } else {
+            generation = active->second;
+        }
+        Worker &worker = workers_.at(generation);
+        uint64_t id = next_lease_++;
+        leases_.emplace(id, Lease{client.fd, generation});
+        worker.leases.insert(id);
+        return "ok\n" + std::to_string(id) + "\n" + worker.guest_socket + "\n" +
+               std::to_string(worker.pid) + "\n" + worker.log.string();
+    }
+
+    static bool parse_lease(const std::string &text, uint64_t &id)
+    {
+        if (text.empty() || text.size() > 20 ||
+            text.find_first_not_of("0123456789") != std::string::npos)
+            return false;
+        try {
+            id = std::stoull(text);
+            return id != 0;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    std::string release(int fd, const std::string &lease)
+    {
+        uint64_t id;
+        if (!parse_lease(lease, id))
+            return "error\ninvalid-lease";
+        auto found = leases_.find(id);
+        if (found == leases_.end() || found->second.owner_fd != fd)
+            return "error\nlease-not-owned";
+        auto worker = workers_.find(found->second.worker);
+        if (worker != workers_.end()) {
+            worker->second.leases.erase(id);
+            if (worker->second.leases.empty())
+                terminate(worker->second, "last-lease");
+        }
+        leases_.erase(found);
+        tick();
+        return "ok";
+    }
+
+    void disconnect(int fd)
+    {
+        std::vector<uint64_t> owned;
+        for (const auto &lease : leases_) {
+            if (lease.second.owner_fd == fd)
+                owned.push_back(lease.first);
+        }
+        for (uint64_t id : owned)
+            release(fd, std::to_string(id));
+    }
+
+    void tick()
+    {
+        auto now = std::chrono::steady_clock::now();
+        for (auto worker = workers_.begin(); worker != workers_.end();) {
+            Worker &entry = worker->second;
+            if (entry.pid > 0) {
+                int status = 0;
+                pid_t result = waitpid(entry.pid, &status, WNOHANG);
+                if (result == entry.pid || (result < 0 && errno == ECHILD)) {
+                    std::cerr
+                        << "[muplard/ServiceWorker] reaped pid=" << entry.pid
+                        << " status=" << status
+                        << " generation=" << entry.generation << std::endl;
+                    entry.pid = 0;
+                    unindex(entry);
+                    std::error_code ec;
+                    fs::remove(entry.socket, ec);
+                } else if (entry.stopping && !entry.killed &&
+                           now >= entry.deadline) {
+                    kill(entry.pid, SIGKILL);
+                    entry.killed = true;
+                }
+            }
+            if (entry.pid == 0 && entry.leases.empty())
+                worker = workers_.erase(worker);
+            else
+                ++worker;
+        }
+    }
+
+    int poll_timeout() const
+    {
+        int timeout = 500;
+        auto now = std::chrono::steady_clock::now();
+        for (const auto &worker : workers_) {
+            if (worker.second.stopping) {
+                if (worker.second.killed)
+                    return 10;
+                auto remaining =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        worker.second.deadline - now)
+                        .count();
+                timeout = std::min(
+                    timeout, static_cast<int>(std::max<int64_t>(1, remaining)));
+            }
+        }
+        return timeout;
+    }
+
+    void shutdown()
+    {
+        for (auto &worker : workers_)
+            terminate(worker.second, "shutdown");
+        // Shutdown may wait for owned children; normal request handling never
+        // waits for a guest to boot or for its RPC endpoint to become ready.
+        auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (std::chrono::steady_clock::now() < deadline) {
+            tick();
+            bool live = false;
+            for (const auto &worker : workers_)
+                live = live || worker.second.pid > 0;
+            if (!live)
+                break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        for (const auto &worker : workers_) {
+            if (worker.second.pid > 0)
+                std::cerr << "[muplard/ServiceWorker] failed to reap owned pid="
+                          << worker.second.pid << std::endl;
+        }
+        std::error_code ec;
+        fs::remove(sockets_, ec);
+        enabled_ = false;
+    }
+};
+
+fs::path sibling_worker_runner(const char *argument)
+{
+#ifdef __APPLE__
+    uint32_t length = 0;
+    _NSGetExecutablePath(nullptr, &length);
+    std::vector<char> path(length);
+    if (_NSGetExecutablePath(path.data(), &length) == 0)
+        return fs::path(path.data()).parent_path() / "mup";
+#else
+    char path[4096];
+    ssize_t size = readlink("/proc/self/exe", path, sizeof(path) - 1);
+    if (size > 0) {
+        path[size] = '\0';
+        return fs::path(path).parent_path() / "mup";
+    }
+#endif
+    return fs::absolute(argument).parent_path() / "mup";
+}
 
 bool send_message(int fd,
                   Opcode opcode,
@@ -144,6 +738,8 @@ bool receive_header_with_fd(int socket_fd,
             int fd_value = -1;
             std::memcpy(&fd_value, CMSG_DATA(cmsg), sizeof(fd_value));
             passed_fd = fd_value;
+            if (passed_fd >= 0)
+                fcntl(passed_fd, F_SETFD, FD_CLOEXEC);
             break;
         }
     }
@@ -783,8 +1379,9 @@ int run_client(const fs::path &socket_path,
         : operation == "subscribe-device-inputs" ? Opcode::SubscribeDeviceInputs
         : operation == "subscribe-device-actions"
             ? Opcode::SubscribeDeviceActions
-        : operation == "binder-transact" ? Opcode::BinderTransact
-                                         : Opcode::Ping;
+        : operation == "service-worker-status" ? Opcode::ServiceWorkerStatus
+        : operation == "binder-transact"       ? Opcode::BinderTransact
+                                               : Opcode::Ping;
     int passed_fd = -1;
     bool sent = false;
     if (opcode == Opcode::FdEcho) {
@@ -829,6 +1426,8 @@ int main(int argc, char **argv)
     fs::path registry_path;
     fs::path pid_path;
     fs::path settings_path;
+    fs::path service_worker_sysroot;
+    fs::path service_worker_runner;
     std::string client_operation;
     std::string client_payload;
     fs::path client_fd_path;
@@ -838,6 +1437,12 @@ int main(int argc, char **argv)
     bool device_self_test = false;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
+        if ((arg == "--service-worker-sysroot" ||
+             arg == "--service-worker-runner") &&
+            i + 1 >= argc) {
+            std::cerr << "muplard: missing value for " << arg << "\n";
+            return 2;
+        }
         if (arg == "--socket" && i + 1 < argc)
             socket_path = argv[++i];
         else if (arg == "--registry" && i + 1 < argc)
@@ -846,6 +1451,10 @@ int main(int argc, char **argv)
             pid_path = argv[++i];
         else if (arg == "--settings" && i + 1 < argc)
             settings_path = argv[++i];
+        else if (arg == "--service-worker-sysroot" && i + 1 < argc)
+            service_worker_sysroot = argv[++i];
+        else if (arg == "--service-worker-runner" && i + 1 < argc)
+            service_worker_runner = argv[++i];
         else if (arg == "--client" && i + 1 < argc)
             client_operation = argv[++i];
         else if (arg == "--payload" && i + 1 < argc)
@@ -885,11 +1494,16 @@ int main(int argc, char **argv)
     std::signal(SIGINT, handle_signal);
     std::signal(SIGTERM, handle_signal);
     std::signal(SIGPIPE, SIG_IGN);
+    // Preserve child ownership until waitpid: an inherited SIGCHLD ignore
+    // disposition would auto-reap workers and permit PID reuse before cleanup.
+    std::signal(SIGCHLD, SIG_DFL);
     std::error_code ec;
     fs::create_directories(socket_path.parent_path(), ec);
     fs::remove(socket_path, ec);
 
     int server = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (server >= 0)
+        fcntl(server, F_SETFD, FD_CLOEXEC);
     if (server < 0) {
         std::cerr << "muplard: socket failed: " << std::strerror(errno) << "\n";
         return 1;
@@ -907,6 +1521,18 @@ int main(int argc, char **argv)
         return 1;
     }
     chmod(socket_path.c_str(), 0600);
+    ServiceWorkers service_workers;
+    std::string worker_error;
+    fs::path worker_runner = service_worker_runner;
+    if (worker_runner.empty() && !service_worker_sysroot.empty())
+        worker_runner = sibling_worker_runner(argv[0]);
+    if (!service_workers.configure(service_worker_sysroot, worker_runner,
+                                   socket_path, worker_error)) {
+        std::cerr << "muplard: " << worker_error << "\n";
+        close(server);
+        fs::remove(socket_path, ec);
+        return 2;
+    }
     if (!pid_path.empty()) {
         fs::create_directories(pid_path.parent_path(), ec);
         std::ofstream(pid_path, std::ios::trunc) << getpid() << "\n";
@@ -938,17 +1564,20 @@ int main(int argc, char **argv)
     std::cerr << "[muplard] listening on " << socket_path << "\n";
 
     while (running.load()) {
+        service_workers.tick();
         std::vector<pollfd> pollfds;
         pollfds.push_back({server, POLLIN, 0});
         for (const auto &client : clients)
             pollfds.push_back({client.fd, POLLIN, 0});
-        int rc = poll(pollfds.data(), pollfds.size(), 500);
+        int rc = poll(pollfds.data(), pollfds.size(),
+                      service_workers.poll_timeout());
         if (rc < 0 && errno != EINTR)
             break;
 
         if (rc > 0 && (pollfds[0].revents & POLLIN)) {
             int fd = accept(server, nullptr, nullptr);
             if (fd >= 0) {
+                fcntl(fd, F_SETFD, FD_CLOEXEC);
                 Client client;
                 client.fd = fd;
                 identify_client(client);
@@ -1017,6 +1646,21 @@ int main(int argc, char **argv)
                             send_message(clients[i].fd, opcode,
                                          header.request_id,
                                          read_text_file(registry_path));
+                        } else if (opcode == Opcode::ServiceWorkerStatus) {
+                            send_message(
+                                clients[i].fd, opcode, header.request_id,
+                                service_workers.status(clients[i].fd, payload));
+                        } else if (opcode == Opcode::ServiceWorkerAcquire) {
+                            send_message(
+                                clients[i].fd, opcode, header.request_id,
+                                service_workers.acquire(clients[i], clients,
+                                                        server, registry_path,
+                                                        payload));
+                        } else if (opcode == Opcode::ServiceWorkerRelease) {
+                            send_message(clients[i].fd, opcode,
+                                         header.request_id,
+                                         service_workers.release(clients[i].fd,
+                                                                 payload));
                         } else if (opcode == Opcode::AppSession) {
                             size_t separator = payload.find('\n');
                             clients[i].app_package =
@@ -1253,6 +1897,7 @@ int main(int argc, char **argv)
                     close(passed_fd);
             }
             if (remove_client) {
+                service_workers.disconnect(clients[i].fd);
                 for (auto transaction = pending_transactions.begin();
                      transaction != pending_transactions.end();) {
                     if (transaction->second.owner_fd == clients[i].fd) {
@@ -1291,8 +1936,11 @@ int main(int argc, char **argv)
         }
     }
 
-    for (auto &client : clients)
+    for (auto &client : clients) {
+        service_workers.disconnect(client.fd);
         close(client.fd);
+    }
+    service_workers.shutdown();
     close(server);
     fs::remove(socket_path, ec);
     if (!pid_path.empty())

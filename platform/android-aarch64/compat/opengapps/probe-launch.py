@@ -63,11 +63,33 @@ def capture_frame(sysroot, started):
     return {"fresh": False}
 
 
+def worker_evidence(text, sysroot):
+    workers = []
+    for component, process, pid, log in re.findall(
+            r"\[Muplar/Service\] worker acquired component=(\S+) process=(\S+) host_pid=(\d+) log=([^\r\n]+)", text):
+        path = Path(log)
+        details = ""
+        if path.is_file() and path.resolve().is_relative_to(sysroot):
+            details = path.read_text(errors="replace")
+        workers.append({
+            "component": component, "process": process, "host_pid": int(pid), "log": log,
+            "ready": "[Muplar/Worker] ready package=" in details,
+            "application_failures": re.findall(r"Application onCreate failed: ([^\r\n]+)", details),
+            "startup_failures": re.findall(r"\[Muplar/Worker\] startup failed: ([^\r\n]+)", details),
+            "created_services": sorted(set(re.findall(r"\[Muplar/Service\] created component=(\S+)", details))),
+            "native_crash": "MUPLAR CRASH HANDLER" in details,
+            "guest_thread_exhaustion": "clone_thread: thread table full" in details,
+        })
+    return workers
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sysroot", required=True, type=Path)
     parser.add_argument("--timeout", default=25, type=int)
     parser.add_argument("--debug-views", action="store_true")
+    parser.add_argument("--service-workers", action="store_true",
+                        help="Enable experimental separate service processes in the private daemon")
     parser.add_argument("--fresh-data", action="store_true",
                         help="Back up Play Store data in the dedicated rootfs before probing")
     args = parser.parse_args()
@@ -107,12 +129,17 @@ def main():
     logpath = WORK / "launch.log"
     started = time.time_ns()
     exit_code_before_stop = None
+    observation_seconds = None
     with (WORK / "service.log").open("w") as service_log:
-        service = subprocess.Popen([
+        service_args = [
             str(ROOT / "build/bin/muplard"), "--socket", str(sock),
             "--registry", str(registry), "--pid-file", str(WORK / "service.pid"),
             "--settings", str(WORK / "probe-settings.db"),
-        ], stdout=service_log, stderr=subprocess.STDOUT)
+        ]
+        if args.service_workers:
+            service_args.extend(["--service-worker-sysroot", str(sysroot),
+                                 "--service-worker-runner", str(ROOT / "build/bin/mup")])
+        service = subprocess.Popen(service_args, stdout=service_log, stderr=subprocess.STDOUT)
         try:
             deadline = time.monotonic() + 5
             while not sock.exists() and time.monotonic() < deadline:
@@ -127,6 +154,7 @@ def main():
             if args.debug_views:
                 env["MUPLAR_DEBUG_VIEWS"] = "all"
             with logpath.open("w") as log:
+                observation_started = time.monotonic()
                 process = subprocess.Popen([
                     str(ROOT / "build/bin/mup"), "--sysroot", str(sysroot),
                     "--apk", str(fixture / "PlayStore.apk"),
@@ -144,12 +172,14 @@ def main():
                         time.sleep(0.1)
                 finally:
                     exit_code_before_stop = process.poll()
+                    observation_seconds = round(time.monotonic() - observation_started, 3)
                     stop(process)
         finally:
             stop(service)
     text = logpath.read_text(errors="replace")
     result = {
         "fresh_data": args.fresh_data,
+        "service_workers_enabled": args.service_workers,
         "data_backup": str(data_backup) if data_backup else None,
         "frame": capture_frame(sysroot, started),
         "guest_thread_exhaustion": "clone_thread: thread table full" in text,
@@ -169,6 +199,7 @@ def main():
             and "main looper exited:" not in text
             and "MUPLAR CRASH HANDLER" not in text),
         "observation_timeout_seconds": args.timeout,
+        "observation_seconds": observation_seconds,
         "service_binding_rejections": [
             {"action": None if action == "null" else action,
              "package": None if package == "null" else package,
@@ -177,9 +208,18 @@ def main():
             for action, package, component, reason in sorted(set(re.findall(
                 r"\[Muplar/Service\] bind rejected action=(.*?) package=(.*?) component=(.*?) reason=([^\r\n]+)", text)))
         ],
+        "service_worker_failures": [
+            {"component": component, "reason": reason}
+            for component, reason in sorted(set(re.findall(
+                r"\[Muplar/Service\] worker failed component=(\S+) reason=([^\r\n]+)", text)))
+        ],
+        "service_workers": worker_evidence(text, sysroot),
+        "service_worker_cleanup_timed_out": "failed to reap owned pid=" in
+            (WORK / "service.log").read_text(errors="replace"),
         "unsupported_system_services": sorted(set(re.findall(
             r"unsupported system service: ([^\r\n]+)", text))),
         "log": str(logpath),
+        "service_log": str(WORK / "service.log"),
         "play_store_support_verified": False,
     }
     (WORK / "probe-result.json").write_text(json.dumps(result, indent=2) + "\n")
