@@ -610,6 +610,10 @@ ArtBootstrapPlan build_art_bootstrap_plan(const ArtBootstrapConfig &config)
         plan.argv.push_back("-Xjitmaxsize:1m");
         // Compile hot paths sooner so JIT kicks in quickly within the cap.
         plan.argv.push_back("-Xjitthreshold:200");
+        // Each ART/native thread owns a Hypervisor vCPU. Leave room within the
+        // host's 64-vCPU limit for application and Binder callback threads.
+        plan.argv.push_back("-XX:ParallelGCThreads=2");
+        plan.argv.push_back("-XX:ConcGCThreads=1");
     };
     if (use_dalvikvm) {
         if (!guest_bootclasspath.empty())

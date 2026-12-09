@@ -35,6 +35,7 @@
 
 extern "C" {
 #include "core/bootstrap.h"
+#include "core/launch.h"
 #include "core/guest.h"
 #include "debug/log.h"
 #include "runtime/forkipc.h"
@@ -2428,15 +2429,14 @@ int GuestRunner::run(const GuestRunnerConfig &cfg)
 
     log_info("[Muplar] exit code: %d", exit_code);
 
-    const char *worker = std::getenv("MUPLAR_SERVICE_WORKER_PACKAGE");
-    if (is_android_run && worker && *worker) {
-        // This headless process owns one ART worker. Guest exit_group must end
-        // all of its threads before any guest mappings are released; elfuse's
-        // general teardown currently leaves secondary vCPUs running. Let the OS
-        // reclaim this disposable child and preserve its guest exit status.
+    // Wake and join sibling guest threads before releasing their mappings.
+    // The runtime defers HVF teardown if a foreign vCPU cannot stop safely.
+    launch_destroy_guest(&g);
+    if (g.host_base != nullptr) {
+        // Deferred VM cleanup leaves live threads whose embedder callbacks
+        // still reference this scope. Do not destroy those host objects first.
         std::_Exit(exit_code);
     }
-    guest_destroy(&g);
     return exit_code;
 }
 

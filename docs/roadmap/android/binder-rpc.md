@@ -31,7 +31,10 @@ connected RPC sessions and native wire encoding, including re-encoding local
 parcel object references for the destination session.
 
 The local relay uses one server worker and no incoming client callback pool.
-Explicit remote connections enable incoming workers for callbacks. This limits
+Explicit remote connections use one incoming worker for callbacks. Service
+bindings share one RPC root per live worker endpoint, preserving Binder identity
+without allocating a new session for each lease. Connection setup is serialized
+per endpoint. Weak cache entries do not retain unused workers. This limits
 pressure on elfuse's current 64-thread table; it does not increase that limit.
 
 Bionic's accept hook queries `SO_DOMAIN`, which the current elfuse socket-option

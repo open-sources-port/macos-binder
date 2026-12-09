@@ -10,6 +10,8 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.Parcel;
+import android.os.RemoteException;
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -28,6 +30,43 @@ final class MuplarRemoteServices {
     private static final AtomicLong nextId = new AtomicLong();
     private static final List<Connection> connections = new ArrayList<>();
     private static final Map<String, Boolean> capabilities = new HashMap<>();
+    private static final class WorkerEndpoint {
+        volatile WeakReference<IBinder> root = new WeakReference<>(null);
+        int users; // guarded by workerRoots
+    }
+    private static final Map<String, WorkerEndpoint> workerRoots = new HashMap<>();
+
+    private static IBinder connectWorker(String endpoint) throws RemoteException {
+        final WorkerEndpoint worker;
+        synchronized (workerRoots) {
+            workerRoots.entrySet().removeIf(entry -> {
+                WorkerEndpoint candidate = entry.getValue();
+                IBinder binder = candidate.root.get();
+                return candidate.users == 0 && (binder == null || !binder.isBinderAlive());
+            });
+            worker = workerRoots.computeIfAbsent(endpoint, key -> new WorkerEndpoint());
+            ++worker.users;
+        }
+        try {
+            // Serialize connection setup only for this worker. A slow endpoint
+            // must not block bindings to another application's process.
+            synchronized (worker) {
+                IBinder root = worker.root.get();
+                if (root == null || !root.isBinderAlive()) {
+                    root = MuplarBinderRpc.connect(endpoint);
+                    worker.root = new WeakReference<>(root);
+                    System.out.println("[Muplar/Service] worker transport connected endpoint=" + endpoint);
+                }
+                return root;
+            }
+        } finally {
+            synchronized (workerRoots) {
+                --worker.users;
+                if (worker.users == 0 && worker.root.get() == null)
+                    workerRoots.remove(endpoint, worker);
+            }
+        }
+    }
 
     static boolean available() {
         String socket = FrameworkServiceClient.getServiceSocket();
@@ -133,7 +172,7 @@ final class MuplarRemoteServices {
                         if (status == null || status.opcode != (STATUS | MuplarSocketClient.REPLY_FLAG) ||
                                 !"alive".equals(status.payload)) throw new IllegalStateException("Worker exited before ready");
                     }
-                    try { root = MuplarBinderRpc.connect(endpoint); break; }
+                    try { root = connectWorker(endpoint); break; }
                     catch (android.os.RemoteException notReady) { Thread.sleep(100); }
                 }
                 if (cancelled) { close(); return; }

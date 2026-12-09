@@ -66,9 +66,9 @@ retain a releasable stale lease while a later acquire starts a fresh generation.
 lifecycle on its main looper without creating an Activity or UI `AppSession`.
 Application or main-looper lifecycle failure terminates the worker rather than
 exposing a ready service or waiting on RPC calls that depend on the failed queue.
-The headless worker host preserves the guest exit status with process exit before
-releasing guest mappings; the general guest teardown path can leave secondary
-vCPUs running and remains outside this worker-specific fix.
+Terminal teardown now uses elfuse's sibling wake/join and thread-affine vCPU
+cleanup before releasing mappings. A live-worker deferral ends the host process
+with the guest status; this supersedes the earlier worker-only exit workaround.
 The caller connects directly to the worker's native Binder RPC
 endpoint and receives the service's actual Binder, including callbacks into the
 caller. Binder objects are not forwarded through a broker between RPC sessions.
@@ -152,8 +152,8 @@ bind them:
 - `com.android.vending/com.google.android.finsky.ipcservers.background.BackgroundGrpcServerAndroidService`,
   requested by `grpc.io.action.BIND`, needs its declared secondary process.
 
-The probe retains `service_binding_rejections` and now records worker
-acquisitions, startup failures, readiness and service creation. The latest
+The November 29 probe retained `service_binding_rejections` and recorded worker
+acquisitions, startup failures, readiness and service creation. That
 worker-enabled probe (`--timeout 90`) creates Play Store's real
 `BackgroundGrpcServerAndroidService` in `com.android.vending:background`; its log
 shows `getDownloads()` calls. GMS application initialization fails with
@@ -185,3 +185,26 @@ The next dependencies are the actual GMS initialization/provider/module context
 and handling the thread and resource failures exposed by real background work. A running
 worker and successful service transactions do not establish visible Play Store
 support.
+
+## CPU budget and teardown follow-up — December 9, 2026
+
+Worker bindings now share a Binder RPC session per endpoint while retaining
+independent leases/death callbacks. Remote sessions use one incoming callback
+worker. The fixture verifies Binder identity across the two client bindings and
+reentrant callback transactions, alongside worker death/rebind and failure cases.
+CPU `sysconf` queries in the ART preload shim honor the real guest affinity mask;
+Java/native queries agree on one available CPU on the 10-CPU test host. Other
+queries such as page size continue through libc. This is a process budget, not
+new CPU-affinity enforcement or complete virtual CPU-topology emulation.
+
+ART uses `-XX:ParallelGCThreads=2` and `-XX:ConcGCThreads=1`. The Hypervisor API
+reports a 64-vCPU maximum, so this does not raise the guest's 64-thread capacity.
+The updated 90.012-second Play Store probe has no native crash or worker cleanup
+timeout, but still reaches the thread limit and retains the blank screen/GMS
+initialization failure. See the [CPU/teardown milestone](./play-store.md) for
+scope, the baseline comparison and remaining dependencies.
+
+`tests/thread_teardown.py` compiles a static Linux guest with
+`aarch64-linux-gnu-gcc` and tests normal exit and guest abort with blocked/running
+siblings. Both preserve their expected host exit status without a host SIGSEGV.
+Results are saved in `build/thread-teardown-test/result.json`.

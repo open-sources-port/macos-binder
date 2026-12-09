@@ -180,6 +180,7 @@ public final class ArtApkMain {
         try {
             System.load("/data/local/tmp/muplar/art/libmuplar_android_art_shim.so");
             System.out.println("[Muplar/ART] runtime shim loaded");
+            System.out.println("[Muplar/ART] available processors=" + Runtime.getRuntime().availableProcessors());
         } catch (Throwable t) {
             System.err.println("[Muplar/ART] runtime shim load failed: "
                 + t.getClass().getName() + ": " + t.getMessage());

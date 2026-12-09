@@ -448,14 +448,14 @@ and shutdown escalation. Enable this experimental path only in a dedicated rootf
 through `--service-worker-sysroot`/`--service-worker-runner`; the Play Store probe exposes
 `--service-workers`.
 
-The latest worker-enabled Play Store probe (`--timeout 90`) creates the actual
+The November 29 worker-enabled Play Store probe (`--timeout 90`) creates the actual
 background gRPC service in `com.android.vending:background` and logs
 `getDownloads()` calls. The GMS advertising-service worker instead fails during
 application initialization with `Must call PhenotypeFlag.init() first`, exits
 normally with status 1 and is reaped. The caller receives
 `Worker exited before ready`.
 
-The final probe ran for 90.08 seconds. Parent application and
+That probe ran for 90.08 seconds. Parent application and
 activity creation complete, the main looper remains running, and no native crash
 or pre-stop process exit is observed. The fresh 1080×1920 frame remains uniform
 white. The guest reaches elfuse's 64-thread limit, so the probe still fails with
@@ -476,6 +476,55 @@ initialization/provider/module context and handling thread and resource failures
 Cross-package workers currently accept only exported, unprotected services;
 Android UID and permission enforcement, isolated-UID services, started/foreground lifecycle,
 automatic restart/reconnection and native FD transfer remain open.
+
+### Guest CPU budget and terminal teardown — December 9, 2026
+
+The host Hypervisor reports a maximum of 64 vCPUs per VM, matching the current
+thread-table capacity. Exited thread slots are already reclaimed; increasing the
+table alone would not increase that host limit. Android processor queries now
+respect the guest affinity mask: the test host exposes 10 configured processors,
+but the guest mask makes one available. The ART preload shim caps the two CPU
+`sysconf` queries to that mask and delegates other queries to libc. This does not
+implement CPU pinning or replace the broader synthetic `/proc` CPU topology.
+ART uses two parallel GC workers and one concurrent GC worker.
+
+Bindings to the same worker endpoint now share a weakly cached Binder RPC root,
+with connection setup serialized per endpoint rather than across applications.
+Each connection still owns its own daemon lease and death registration. Remote
+sessions use one incoming callback worker. The worker fixture verifies shared
+Binder identity and reentrant calls from a client callback back into the service,
+as well as matching Java/native CPU counts and an unchanged page-size query.
+
+`GuestRunner` now calls elfuse's thread-aware terminal teardown: request group
+exit, wake blocked siblings, join them, and destroy thread-affine vCPUs before
+unmapping guest memory. If live workers require deferred VM cleanup, the host
+process exits with the guest status. This replaces the earlier worker-only exit
+workaround. A standalone regression holds condition-variable, pipe-read and
+running CPU siblings during both normal exit and a deliberate guest abort;
+host exit statuses remain 23 and 134, without a teardown SIGSEGV.
+
+The fresh baseline reproduced thread exhaustion, a native abort and incomplete
+bounded worker cleanup. With the CPU and transport budgets, the 90.012-second
+probe completes application/activity startup and remains alive without a native
+crash; all workers are reaped. The screen remains uniform white and the runtime
+still reaches its 64-thread limit. GMS still fails with
+`Must call PhenotypeFlag.init() first`. These changes do not clear the Play Store
+acceptance gate. The probe now records `processor_budgets` and
+`worker_rpc_endpoints`; evidence is under `build/opengapps/`.
+
+Reproduce the terminal teardown regression with
+`python3 tests/thread_teardown.py --sysroot build/opengapps/probe-rootfs`
+(requires `aarch64-linux-gnu-gcc`). Build the shim/bootstrap with `--no-sync` and
+stage only the dedicated rootfs. The remaining work includes live-thread capacity
+or scheduling within the Hypervisor limit and real GMS initialization/provider
+execution; merely advertising more thread slots cannot solve the vCPU bound.
+
+The worker, reentrant-callback, Binder/Parcel, package, local-service and terminal
+teardown regressions pass. Changed C/C++ code passes formatting checks. The
+installed clang-format 23 also reports unchanged baseline formatting in the shim
+and two Android helper headers; cppcheck reports an existing `objectIndex`
+warning at `gpu_bridge.cpp:1081`. With that one baseline diagnostic excluded,
+full cppcheck passes. No unrelated code was reformatted or suppressed in source.
 
 ### Static implementation gaps
 

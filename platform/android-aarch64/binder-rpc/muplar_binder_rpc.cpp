@@ -746,7 +746,7 @@ jobject connectServer(JNIEnv *env, jclass, jstring socket)
     if (!path)
         return nullptr;
     auto session = RpcSession::make();
-    session->setMaxIncomingThreads(2);
+    session->setMaxIncomingThreads(1);
     status_t status = session->setupUnixDomainClient(path);
     env->ReleaseStringUTFChars(socket, path);
     if (status != OK) {

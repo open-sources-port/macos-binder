@@ -1,6 +1,10 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <math.h>
 #include <errno.h>
 #include <poll.h>
+#include <sched.h>
 #include <sys/eventfd.h>
 #include <stdatomic.h>
 #include <stddef.h>
@@ -25,6 +29,48 @@
 #include <signal.h>
 #include <ucontext.h>
 #include "muplar_font.h"
+
+/* The guest exposes an affinity mask independently of the host CPU topology.
+ * ART/libcore use sysconf to size application pools; honor the guest mask so
+ * they do not create host-sized pools inside a smaller virtual CPU budget. */
+long sysconf(int name)
+{
+    typedef long (*sysconf_fn)(int);
+    static _Atomic(sysconf_fn) resolved;
+    sysconf_fn next = atomic_load_explicit(&resolved, memory_order_acquire);
+    if (!next) {
+        next = (sysconf_fn) dlsym(RTLD_NEXT, "sysconf");
+        if (next)
+            atomic_store_explicit(&resolved, next, memory_order_release);
+    }
+    if (!next) {
+        errno = ENOSYS;
+        return -1;
+    }
+    long configured = next(name);
+    if ((name == _SC_NPROCESSORS_ONLN || name == _SC_NPROCESSORS_CONF) &&
+        configured > 0) {
+        cpu_set_t mask;
+        memset(&mask, 0, sizeof(mask));
+        if (sched_getaffinity(0, sizeof(mask), &mask) == 0) {
+            const unsigned char *bytes = (const unsigned char *) &mask;
+            long available = 0;
+            for (size_t i = 0; i < sizeof(mask); ++i)
+                available += __builtin_popcount((unsigned int) bytes[i]);
+            if (available > 0) {
+                long budget = available < configured ? available : configured;
+                static _Atomic int logged;
+                if (!atomic_exchange_explicit(&logged, 1, memory_order_relaxed))
+                    fprintf(stderr,
+                            "[Muplar/ART] processor budget configured=%ld "
+                            "available=%ld\n",
+                            configured, budget);
+                return budget;
+            }
+        }
+    }
+    return configured;
+}
 
 /* Bionic's netd accept hook queries Linux SO_DOMAIN after accept4. elfuse
  * already translates getsockname addresses, but has no SO_DOMAIN sockopt.

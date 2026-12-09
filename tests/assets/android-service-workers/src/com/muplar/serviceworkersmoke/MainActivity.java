@@ -28,6 +28,7 @@ public final class MainActivity extends Activity {
     private final IBinder[] initialBinders = new IBinder[2];
     private final int[] initialCalls = new int[2];
     private volatile boolean failed;
+    private volatile IBinder callbackTarget;
     private String initialInstance, killedInstance;
     private int disconnects, replacementConnections, nullCallbacks, brokenCallbacks, crashCallbacks;
     private enum Stage { INITIAL, CLEAN_RELEASE, KILL_BIND, WAIT_DEATH, REPLACEMENT, NULL_BIND, BROKEN_BIND, CRASH_BIND, FINISHED }
@@ -46,10 +47,14 @@ public final class MainActivity extends Activity {
 
     private final Binder callback = new Binder() {
         { attachInterface(null, SharedState.CALLBACK_DESCRIPTOR); }
-        @Override protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) {
+        @Override protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
             if (code != SharedState.QUERY) return false;
             data.enforceInterface(SharedState.CALLBACK_DESCRIPTOR);
             int input = data.readInt();
+            IBinder target = callbackTarget;
+            SharedState.require(target != null, "callback has no reentrant target");
+            verifyInfo(query(target));
+            System.out.println("WORKER_REENTRANT_CALLBACK_PASS");
             callbackCalls.incrementAndGet();
             reply.writeNoException(); reply.writeInt(input * 2);
             reply.writeString(Application.getProcessName()); reply.writeInt(SharedState.value);
@@ -103,6 +108,8 @@ public final class MainActivity extends Activity {
         SharedState.require(initialInstance.equals(info.instance), "two clients did not share one worker service instance");
         initialBinders[index] = binder;
         if (initialCalls[0] != 1 || initialCalls[1] != 1) return;
+        SharedState.require(initialBinders[0] == initialBinders[1],
+            "two bindings did not share a Binder RPC session");
         verifyCallback(initialBinders[0]);
         System.out.println("WORKER_TWO_CLIENTS_CONNECTED instance=" + initialInstance + " process=" + info.processName + " guest_pid=" + info.pid);
         unbindService(initial[0]);
@@ -275,11 +282,12 @@ public final class MainActivity extends Activity {
     }
     private void verifyCallback(IBinder binder) throws RemoteException {
         Parcel data = Parcel.obtain(binder), reply = Parcel.obtain();
+        callbackTarget = binder;
         try {
             data.writeInterfaceToken(SharedState.DESCRIPTOR); data.writeStrongBinder(callback);
             SharedState.require(binder.transact(SharedState.CALLBACK, data, reply, 0), "remote callback operation failed");
             reply.readException(); SharedState.require(reply.readInt() == 42, "remote callback result wrong");
-        } finally { data.recycle(); reply.recycle(); }
+        } finally { callbackTarget = null; data.recycle(); reply.recycle(); }
     }
     private void check(Checked action) {
         if (failed) return;

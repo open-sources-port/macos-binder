@@ -183,6 +183,13 @@ def main():
         "data_backup": str(data_backup) if data_backup else None,
         "frame": capture_frame(sysroot, started),
         "guest_thread_exhaustion": "clone_thread: thread table full" in text,
+        "processor_budgets": [
+            {"configured": int(configured), "available": int(available)}
+            for configured, available in sorted(set(re.findall(
+                r"\[Muplar/ART\] processor budget configured=(\d+) available=(\d+)", text)))
+        ],
+        "worker_rpc_endpoints": sorted(set(re.findall(
+            r"\[Muplar/Service\] worker transport connected endpoint=(\S+)", text))),
         "binder_transport": "rpc" if "[Muplar/BinderRPC] native socket transport initialized" in text else "kernel-unavailable",
         "application_on_create_failed": "Application onCreate failed" in text,
         "activity_on_create_failed": "failed to invoke onCreate" in text,
